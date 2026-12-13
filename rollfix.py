@@ -214,6 +214,82 @@ def locate(A, B, min_cols):
 
 # ---------------------------------------------------------------- frame finding
 
+def overlap_samples(A, B, ov, dy, C, step=3):
+    """Corresponding pixels (N x C float) of A's and B's shared columns, edges trimmed."""
+    a, b = overlap_views(A, B, ov, dy)
+    m = ov // 10
+    a = a[::step, m: ov - m: step, :C].reshape(-1, C).astype(np.float32)
+    b = b[::step, m: ov - m: step, :C].reshape(-1, C).astype(np.float32)
+    return a, b
+
+
+def fit_tone(src, dst, vmax):
+    """Per-channel monotone curves (float arrays of length vmax+1) mapping src values onto dst.
+
+    src/dst are the same film pixels as seen by two scans. The curve matches their quantiles
+    over the overlap's tonal range and extends linearly beyond it."""
+    x = np.arange(vmax + 1, dtype=np.float64)
+    qs = np.r_[1, 2, 5:96:5, 98, 99]
+    out = []
+    for c in range(src.shape[1]):
+        s, d = src[:, c], dst[:, c]
+        keep = (s > 0.002 * vmax) & (s < 0.995 * vmax) & (d > 0.002 * vmax) & (d < 0.995 * vmax)
+        s, d = s[keep], d[keep]
+        if s.size < 1000:
+            out.append(x.copy())
+            continue
+        ps, pd = np.percentile(s, qs), np.percentile(d, qs)
+        if ps[-1] - ps[0] < 0.05 * vmax:          # narrow tonal range: shift only
+            out.append(np.clip(x + float(np.median(d - s)), 0, vmax))
+            continue
+        g = float(np.clip((pd[-1] - pd[0]) / (ps[-1] - ps[0]), 0.75, 1.33))
+        xs = np.r_[0.0, ps, float(vmax)]
+        ys = np.r_[pd[0] - g * ps[0], pd, pd[-1] + g * (vmax - ps[-1])]
+        k = np.r_[True, np.diff(xs) > 0]
+        ys = np.maximum.accumulate(ys[k])
+        out.append(np.clip(np.interp(x, xs[k], ys), 0, vmax))
+    return out
+
+
+def grade_luts(rgb, vmax, mode, black_pct, white_pct, gamma, wb_strength, dtype):
+    """Per-frame grade, as if the frame had been scanned on its own.
+
+    neutral: VueScan-style "Neutral": black/white points in linear light, one stretch for all
+             channels (colour ratios kept).
+    wb:      per-channel black point, white-patch balance (brightest unclipped 2%, partial
+             strength), then the shared stretch.
+    Stats skip a 5% border so frame lines and film edges don't set the points. Every step is
+    per channel and pointwise, so the result is one LUT per channel: (3, vmax+1).
+    Returns (luts, info string)."""
+    h, w = rgb.shape[:2]
+    m, n = h // 20, w // 20
+    lin = np.power(np.clip(rgb[m:h - m: 2, n:w - n: 2, :3].astype(np.float32) / vmax, 0, 1), gamma)
+    if mode == "wb":
+        blk = np.array([np.percentile(lin[..., c], black_pct) for c in range(3)])
+        clipped = lin.max(axis=2) >= 0.98
+        l = np.clip(lin - blk, 0, None)
+        ok = ~clipped if (~clipped).sum() > 1000 else np.ones_like(clipped)
+        full = np.ones(3)
+        for _ in range(3):   # re-pick the white patch on the balanced image (removes cast bias)
+            y = (l * full).mean(axis=2)
+            sel = ok & (y >= np.percentile(y[ok], 98))
+            mc = l[sel].mean(axis=0)
+            full = mc.mean() / np.maximum(mc, 1e-6)
+        gain = full ** wb_strength
+        gain /= gain.max() if gain.max() > 0 else 1
+    else:
+        blk = np.full(3, np.percentile(lin.min(axis=2), black_pct))
+        gain = np.ones(3)
+    l = np.clip(lin - blk, 0, None) * gain
+    wt = max(float(np.percentile(l.max(axis=2), 100 - white_pct)), 1e-3)
+    x = np.power(np.arange(vmax + 1, dtype=np.float64) / vmax, gamma)
+    luts = np.stack([np.rint(np.power(np.clip((x - blk[c]) * gain[c] / wt, 0, 1), 1 / gamma) * vmax)
+                     for c in range(3)]).astype(dtype)
+    info = (f"black {' '.join(f'{v:.4f}' for v in blk)}  gain {' '.join(f'{v:.2f}' for v in gain)}"
+            f"  white {wt:.3f} (linear)")
+    return luts, info
+
+
 def smooth(x, n):
     n = max(1, int(n))
     k = np.ones(n) / n
@@ -476,6 +552,24 @@ def main():
     ap.add_argument("--jpeg", action="store_true",
                     help="also write half-resolution 8-bit JPEGs to OUT/jpg/")
     ap.add_argument("--jpeg-quality", type=int, default=92)
+    ap.add_argument("--grade", choices=["none", "neutral", "wb"], default="none",
+                    help="grade each frame as if scanned on its own: neutral = VueScan-style "
+                         "Neutral levels; wb = levels plus white balance. Scan with VueScan Color "
+                         "balance = None so all scans match, then let rollfix grade")
+    ap.add_argument("--black-pct", type=float, default=0.1,
+                    help="--grade: %% of pixels allowed to clip to black (default 0.1)")
+    ap.add_argument("--white-pct", type=float, default=0.5,
+                    help="--grade: %% of pixels allowed to clip to white (default 0.5)")
+    ap.add_argument("--gamma", type=float, default=2.2,
+                    help="--grade: gamma of the scans' encoding (default 2.2)")
+    ap.add_argument("--wb-strength", type=float, default=0.7,
+                    help="--grade wb: 0 keeps the cast, 1 makes the brightest area fully neutral "
+                         "(default 0.7)")
+    ap.add_argument("--match-tone", action="store_true",
+                    help="even out brightness/colour steps between scans (fits a tone curve in "
+                         "each overlap; use when VueScan's colour was not locked)")
+    ap.add_argument("--blend-mm", type=float, default=None,
+                    help="cross-fade width at each join in mm (default 0, or 2 with --match-tone)")
     ap.add_argument("--keep-blank", action="store_true",
                     help="keep blank frames at the roll ends (default: skip them)")
     ap.add_argument("--keep-partial", action="store_true", help="also write cut-off end frames")
@@ -735,6 +829,53 @@ def main():
         own.append((s_, max(s_, e_)))
     print(f"strip: {X/ppm:.2f} mm x {(y1-y0)/ppm:.2f} mm")
 
+    # ---- tone matching: curves chained outwards from the middle scan
+    C3 = min(3, first.shape[2])
+    luts = None
+    if args.match_tone:
+        if first.dtype not in (np.uint8, np.uint16):
+            print(f"  --match-tone: {first.dtype} scans not supported, skipped")
+        else:
+            vmax = int(np.iinfo(first.dtype).max)
+            ident = np.arange(vmax + 1, dtype=np.float64)
+            fwd, bwd, steps = [], [], []
+            for k, (ov, dy, sc, weak) in enumerate(regs):
+                if weak or ov < min_ov:
+                    fwd.append(None)
+                    bwd.append(None)
+                    continue
+                sa, sb = overlap_samples(scans.load(seq[k]), scans.load(seq[k + 1]), ov, dy, C3)
+                fwd.append(fit_tone(sb, sa, vmax))   # scan k+1 values -> scan k
+                bwd.append(fit_tone(sa, sb, vmax))   # scan k values -> scan k+1
+                steps.append((float(np.abs(np.median(sa - sb, axis=0)).max()) / vmax * 100,
+                              f"{short[k]}|{short[k+1]}"))
+            ref = n // 2
+            cur = [None] * n
+            cur[ref] = [ident] * C3
+            for i in range(ref + 1, n):
+                m = fwd[i - 1]
+                cur[i] = [ident] * C3 if m is None else \
+                    [np.interp(m[c], ident, cur[i - 1][c]) for c in range(C3)]
+            for i in range(ref - 1, -1, -1):
+                m = bwd[i]
+                cur[i] = [ident] * C3 if m is None else \
+                    [np.interp(m[c], ident, cur[i + 1][c]) for c in range(C3)]
+            luts = [np.stack([np.clip(np.rint(l), 0, vmax) for l in cur[i]]).astype(first.dtype)
+                    for i in range(n)]
+            steps.sort(reverse=True)
+            print(f"tone match: {len(steps)} joins, reference {short[ref]}; largest steps "
+                  + ", ".join(f"{lab} {s:.1f}%" for s, lab in steps[:5]))
+    blend = args.blend_mm if args.blend_mm is not None else (2.0 if args.match_tone else 0.0)
+
+    def tone(arr, i):
+        """Apply scan i's tone curve to the colour channels of arr (copy)."""
+        if luts is None:
+            return arr
+        arr = arr.copy()
+        for c in range(min(C3, arr.shape[-1])):
+            arr[..., c] = luts[i][c][arr[..., c]]
+        return arr
+
     prof = np.zeros(X, np.float32)
     for i, (s_, e_) in enumerate(own):
         prof[s_:e_] = profs[i][s_ - gx[i]: e_ - gx[i]]
@@ -782,9 +923,20 @@ def main():
     prev = np.zeros((ph + ruler, X // f + 1, 3), np.uint8)
     for i, (s, e) in enumerate(own):
         t = tiles[i][(y0 - gy[i]) // f:][:ph]
+        if luts is not None:   # tiles are 8-bit: map through the curve at 8-bit steps
+            sc8 = 257 if first.dtype == np.uint16 else 1
+            l8 = (luts[i][:, np.arange(256) * sc8] // sc8).astype(np.uint8)
+            t = np.stack([l8[c][t[..., c]] for c in range(t.shape[2])], axis=2)
         dcols = np.arange(s // f, min(e // f + 1, prev.shape[1]))  # no rounding gaps
         scols = np.clip((dcols * f - gx[i]) // f, 0, t.shape[1] - 1)
         prev[: t.shape[0], dcols] = t[:, scols]
+    if args.grade != "none":   # approximate: measured on the preview's own pixels
+        for st, en in frames:
+            r = prev[:ph, st // f: en // f]
+            if r.size:
+                lu, _ = grade_luts(r, 255, args.grade, args.black_pct, args.white_pct, args.gamma,
+                                   args.wb_strength, np.uint8)
+                prev[:ph, st // f: en // f] = np.stack([lu[c][r[..., c]] for c in range(3)], axis=2)
     im = Image.fromarray(prev)
     d = ImageDraw.Draw(im)
     for mm in range(0, int(X / ppm) + 1):
@@ -816,7 +968,27 @@ def main():
             if a0 >= a1:
                 continue
             a = scans.load(seq[i])
-            out[:, a0 - st: a1 - st] = a[y0 - gy[i]: y1 - gy[i], a0 - gx[i]: a1 - gx[i], :C]
+            out[:, a0 - st: a1 - st] = tone(a[y0 - gy[i]: y1 - gy[i], a0 - gx[i]: a1 - gx[i], :C], i)
+        for i in range(1, n) if blend > 0 else ():   # cross-fade good joins
+            if regs[i - 1][3]:
+                continue
+            c = own[i][0]
+            hw = int(min(blend * ppm / 2, c - gx[i], gx[i - 1] + widths[i - 1] - c))
+            b0, b1 = max(st, c - hw), min(en, c + hw)
+            if hw < 2 or b0 >= b1:
+                continue
+            A = tone(scans.load(seq[i - 1])[y0 - gy[i - 1]: y1 - gy[i - 1],
+                                            b0 - gx[i - 1]: b1 - gx[i - 1], :C], i - 1)
+            B = tone(scans.load(seq[i])[y0 - gy[i]: y1 - gy[i], b0 - gx[i]: b1 - gx[i], :C], i)
+            w = ((np.arange(b0, b1) - (c - hw) + 0.5) / (2 * hw))[None, :, None].astype(np.float32)
+            mix = A.astype(np.float32) * (1 - w) + B.astype(np.float32) * w
+            out[:, b0 - st: b1 - st] = np.rint(mix).astype(dt)
+        if args.grade != "none" and dt in (np.uint8, np.uint16) and C >= 3:
+            lu, info = grade_luts(out, int(np.iinfo(dt).max), args.grade, args.black_pct,
+                                  args.white_pct, args.gamma, args.wb_strength, dt)
+            for c in range(3):
+                out[..., c] = lu[c][out[..., c]]
+            print(f"  frame {k:2d}: {args.grade} {info}")
         if args.rotate is not None or args.mirror:   # orientation as seen in preview.jpg, then rotate
             if args.mirror:
                 out = out[:, ::-1]

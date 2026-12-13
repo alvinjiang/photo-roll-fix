@@ -35,7 +35,11 @@ pillow.
 - Input: frame offset 0, **frame spacing 32 mm** (about 5–6 mm of overlap per step), frame
   alignment off, batch list long enough to cover the roll (e.g. 1–58 for a 36–46 frame roll).
 - Crop: **Crop size = Maximum** so every scan is the same size. Multi crop off.
-- Colour and exposure locked, so overlaps match.
+- Colour: **Color balance = None** (and Lock film base color for negatives), exposure locked.
+  Every scan then gets the same processing, so overlaps match. VueScan's auto colour modes
+  (Neutral, White balance, ...) set levels per scan, which shows as brightness/colour steps at
+  the joins. Let rollfix do that grading per frame instead (`--grade`). For scans that already
+  have steps, `--match-tone` evens them out.
 - Output: 48-bit TIFF, raw file off, one TIFF per scan in the folder.
 
 ## Run
@@ -95,6 +99,10 @@ filenames). Then:
 | `--pitch-mm P --offset-mm O` | Manual cut at a fixed pitch instead of auto frame detection. |
 | `--width-mm W` | Crop every frame to a fixed width, centred in its cell. |
 | `--keep-blank` | Keep blank frames at the start/end of the roll. |
+| `--grade neutral` | Grade each frame as if it was scanned on its own, like VueScan's Neutral: black/white points in linear light, one stretch for all channels (colour cast kept, good for sunsets and night). `--black-pct` / `--white-pct` set the clipping (0.1 / 0.5 %). |
+| `--grade wb` | As neutral, plus white balance: per-channel black point and the brightest unclipped 2% pulled towards neutral by `--wb-strength` (0.7). |
+| `--match-tone` | Even out brightness/colour steps between scans: fits a tone curve in each overlap, chained from the middle scan, and cross-fades joins over 2 mm. |
+| `--blend-mm B` | Cross-fade width at each join (default 0, or 2 with `--match-tone`). |
 | `--step-mm S` | Scan step used for unmatched joins (default: median of matched joins). |
 
 Run `./rollfix --help` for the full list.
