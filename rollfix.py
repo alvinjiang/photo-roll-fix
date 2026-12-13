@@ -297,12 +297,15 @@ def smooth(x, n):
 
 
 def centre_dark(pr, wide, g, s):
-    """Middle of the darkest run of columns around frame line g (all in reduced px; s px/mm).
-    Keeps g if the run is not a clear narrow band (> 4 mm wide or > 2 mm away)."""
-    a, b = max(0, g - int(2.5 * s)), min(len(pr), g + int(2.5 * s) + 1)
+    """Middle of the darkest run of columns near frame line g (all in reduced px; s px/mm).
+
+    The darkest point is searched within +-3 mm of g; the run around it may extend further.
+    Keeps g if the run is not a clear narrow band (> 4 mm wide or centre > 3 mm away)."""
+    a, b = max(0, g - int(6 * s)), min(len(pr), g + int(6 * s) + 1)
     k = max(1, int(0.15 * s))           # ignore single odd columns (dust, noise)
     loc = np.array([np.median(pr[max(0, i - k): i + k + 1]) for i in range(a, b)])
-    j = int(np.argmin(loc))
+    s0, s1 = max(0, g - int(3 * s) - a), min(len(loc), g + int(3 * s) + 1 - a)
+    j = s0 + int(np.argmin(loc[s0:s1]))
     thr = loc[j] + 0.15 * (wide[g] - loc[j])
     l = j
     while l > 0 and loc[l - 1] <= thr:
@@ -311,7 +314,7 @@ def centre_dark(pr, wide, g, s):
     while r < len(loc) - 1 and loc[r + 1] <= thr:
         r += 1
     c = a + (l + r) / 2.0
-    return c if (r - l) <= 4 * s and abs(c - g) <= 2 * s else float(g)
+    return c if (r - l) <= 4 * s and abs(c - g) <= 3 * s else float(g)
 
 
 def auto_frames(prof, ppm, pitch_mm=None, hi=None):
