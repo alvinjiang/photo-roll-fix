@@ -314,12 +314,14 @@ def centre_dark(pr, wide, g, s):
     return c if (r - l) <= 4 * s and abs(c - g) <= 2 * s else float(g)
 
 
-def auto_frames(prof, ppm, pitch_mm=None):
+def auto_frames(prof, ppm, pitch_mm=None, hi=None):
     """Frame cells (start, end) in px, from the narrow dark lines between frames.
 
     A frame line is a ~1-1.5 mm band darker than the 8 mm around it. Broad dark picture
     areas don't qualify. Spacing varies (e.g. 36.6-39.2 mm), so each line is tracked from
     the previous one within +-3 mm.
+    hi: optional per-column 90th-percentile profile, used to centre each line: a frame line is
+    dark over the whole film height, a dark picture area next to it usually is not.
     """
     q = max(1, int(ppm // 20))                     # work at ~20 px/mm
     n_ = len(prof) // q * q
@@ -336,8 +338,8 @@ def auto_frames(prof, ppm, pitch_mm=None):
         nf = 1 << int(np.ceil(np.log2(2 * X)))
         F = np.fft.rfft(z, nf)
         ac = np.fft.irfft(F * np.conj(F), nf)[:X]
-        lo, hi = int(34 * s), int(42 * s)
-        p = lo + int(np.argmax(ac[lo:hi]))
+        lo_, hi_ = int(34 * s), int(42 * s)
+        p = lo_ + int(np.argmax(ac[lo_:hi_]))
     # candidate frame lines: local maxima of vc, at least 3 mm apart
     order = np.argsort(vc)[::-1]
     taken = np.zeros(X, bool)
@@ -379,7 +381,9 @@ def auto_frames(prof, ppm, pitch_mm=None):
     # centre each line on its dark run: when one side of a line is a dark picture area, the
     # contrast peak sits at the bright-side edge of the band rather than in its middle
     found = set(cand)
-    gaps = [centre_dark(pr, wide, int(g), s) if int(g) in found else g for g in gaps]
+    ph_ = pr if hi is None else hi[:n_].reshape(-1, q).mean(axis=1)
+    wh = wide if hi is None else smooth(ph_, 8.0 * s)
+    gaps = [centre_dark(ph_, wh, int(g), s) if int(g) in found else g for g in gaps]
     if not gaps:
         gaps = [0.0]
     # extend with the pitch to the roll ends (blank ends are dropped later)
@@ -392,15 +396,18 @@ def auto_frames(prof, ppm, pitch_mm=None):
     return cells, p * q
 
 
-def drop_blank_ends(cells, prof):
-    """Drop blank (unexposed/leader) frames at either end of the roll."""
+def drop_blank_ends(cells, rowsd):
+    """Drop blank (unexposed/leader) frames at either end of the roll.
+
+    rowsd: per-column spread of brightness down the film. Picture frames, even dark night
+    scenes, have structure top to bottom; blank film and leader have almost none."""
     def sd(c):
-        a, b = int(max(0, c[0] + 0.1 * (c[1] - c[0]))), int(min(len(prof), c[1] - 0.1 * (c[1] - c[0])))
-        return float(np.std(prof[a:b])) if b > a else 0.0
+        a, b = int(max(0, c[0] + 0.1 * (c[1] - c[0]))), int(min(len(rowsd), c[1] - 0.1 * (c[1] - c[0])))
+        return float(np.mean(rowsd[a:b])) if b > a else 0.0
     sds = [sd(c) for c in cells]
     if not sds:
         return cells, 0
-    thr = 0.25 * float(np.median(sds))
+    thr = 0.3 * float(np.median(sds))
     a, b = 0, len(cells)
     while a < b and sds[a] < thr:
         a += 1
@@ -651,6 +658,7 @@ def main():
     f = max(1, int(round(H0 / args.preview_height)))
     f = max(f, int(np.ceil(N * first.shape[1] / 60000)))  # JPEG width limit 65535
     widths, heights, profs, tiles, smalls = [], [], [], [], []
+    profs_hi, profs_sd = [], []
     regs0 = {}
     prev_g = None
     for i in range(N):
@@ -660,6 +668,8 @@ def main():
         widths.append(w)
         heights.append(h)
         profs.append(np.median(g[int(h * 0.2): int(h * 0.8)], axis=0))  # robust to picture detail
+        profs_hi.append(np.percentile(g[int(h * 0.05): int(h * 0.95): 4], 90, axis=0))
+        profs_sd.append(g[int(h * 0.1): int(h * 0.9): 4].std(axis=0))
         smalls.append(gradmag(small_gray(g, D)))
         t = a[::f, ::f, : min(3, a.shape[2])].astype(np.float32)
         if a.dtype == np.uint16:
@@ -834,6 +844,8 @@ def main():
     widths = [widths[q] for q in seq]
     heights = [heights[q] for q in seq]
     profs = [profs[q] for q in seq]
+    profs_hi = [profs_hi[q] for q in seq]
+    profs_sd = [profs_sd[q] for q in seq]
     tiles = [tiles[q] for q in seq]
     short = [labels[q] for q in seq]
     n = len(seq)
@@ -902,8 +914,12 @@ def main():
         return arr
 
     prof = np.zeros(X, np.float32)
+    prof_hi = np.zeros(X, np.float32)
+    prof_sd = np.zeros(X, np.float32)
     for i, (s_, e_) in enumerate(own):
         prof[s_:e_] = profs[i][s_ - gx[i]: e_ - gx[i]]
+        prof_hi[s_:e_] = profs_hi[i][s_ - gx[i]: e_ - gx[i]]
+        prof_sd[s_:e_] = profs_sd[i][s_ - gx[i]: e_ - gx[i]]
 
     # ---- frames
     if args.offset_mm is not None:
@@ -917,7 +933,7 @@ def main():
             k += 1
         mode = "manual"
     else:
-        cells, p = auto_frames(prof, ppm, args.pitch_mm)
+        cells, p = auto_frames(prof, ppm, args.pitch_mm, prof_hi)
         mode = "auto"
         if args.cut:
             edges = [c[0] for c in cells] + [cells[-1][1]]
@@ -928,7 +944,7 @@ def main():
             edges.sort()
             cells = list(zip(edges[:-1], edges[1:]))
     if not args.keep_blank:
-        cells, nb = drop_blank_ends(cells, prof)
+        cells, nb = drop_blank_ends(cells, prof_sd)
         if nb:
             print(f"skipped {nb} blank frame(s) at the roll ends (--keep-blank to keep)")
     wpx = args.width_mm * ppm if args.width_mm else None
