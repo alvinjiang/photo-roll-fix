@@ -296,6 +296,24 @@ def smooth(x, n):
     return np.convolve(np.pad(x, n, mode="edge"), k, mode="same")[n:-n]
 
 
+def centre_dark(pr, wide, g, s):
+    """Middle of the darkest run of columns around frame line g (all in reduced px; s px/mm).
+    Keeps g if the run is not a clear narrow band (> 4 mm wide or > 2 mm away)."""
+    a, b = max(0, g - int(2.5 * s)), min(len(pr), g + int(2.5 * s) + 1)
+    k = max(1, int(0.15 * s))           # ignore single odd columns (dust, noise)
+    loc = np.array([np.median(pr[max(0, i - k): i + k + 1]) for i in range(a, b)])
+    j = int(np.argmin(loc))
+    thr = loc[j] + 0.15 * (wide[g] - loc[j])
+    l = j
+    while l > 0 and loc[l - 1] <= thr:
+        l -= 1
+    r = j
+    while r < len(loc) - 1 and loc[r + 1] <= thr:
+        r += 1
+    c = a + (l + r) / 2.0
+    return c if (r - l) <= 4 * s and abs(c - g) <= 2 * s else float(g)
+
+
 def auto_frames(prof, ppm, pitch_mm=None):
     """Frame cells (start, end) in px, from the narrow dark lines between frames.
 
@@ -358,6 +376,10 @@ def auto_frames(prof, ppm, pitch_mm=None):
             gaps.append((cand[i_] + cand[k_]) / 2.0)
         i_ = k_
     gaps.sort()
+    # centre each line on its dark run: when one side of a line is a dark picture area, the
+    # contrast peak sits at the bright-side edge of the band rather than in its middle
+    found = set(cand)
+    gaps = [centre_dark(pr, wide, int(g), s) if int(g) in found else g for g in gaps]
     if not gaps:
         gaps = [0.0]
     # extend with the pitch to the roll ends (blank ends are dropped later)
@@ -522,6 +544,9 @@ def main():
     ap.add_argument("--pitch-mm", type=float, help="frame-to-frame distance in mm, e.g. 38.00 "
                     "(with --offset-mm: manual cut; alone: hint for auto detection)")
     ap.add_argument("--offset-mm", type=float, help="start of frame 1 from strip start, mm")
+    ap.add_argument("--cut", type=float, nargs="+", action="extend", metavar="MM",
+                    help="force a frame line at these strip positions in mm (as read off "
+                         "preview.jpg's ruler); each moves the nearest auto cut")
     ap.add_argument("--width-mm", type=float, help="output frame width in mm, centred in each "
                     "pitch cell (default: full pitch)")
     ap.add_argument("--dpi", type=float, help="override scan dpi (default: from TIFF, else 4000)")
@@ -894,6 +919,14 @@ def main():
     else:
         cells, p = auto_frames(prof, ppm, args.pitch_mm)
         mode = "auto"
+        if args.cut:
+            edges = [c[0] for c in cells] + [cells[-1][1]]
+            for mm in args.cut:
+                k = int(np.argmin([abs(e - mm * ppm) for e in edges]))
+                print(f"  cut at {mm:.1f} mm (auto had {edges[k]/ppm:.1f} mm)")
+                edges[k] = mm * ppm
+            edges.sort()
+            cells = list(zip(edges[:-1], edges[1:]))
     if not args.keep_blank:
         cells, nb = drop_blank_ends(cells, prof)
         if nb:

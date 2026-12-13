@@ -97,6 +97,8 @@ filenames). Then:
 | `--rotate 0\|90\|180\|270` | Write frames as they look in `preview.jpg`, rotated clockwise by that much. Without it, frames keep the scans' orientation. |
 | `--mirror` | Flip frames left-right. |
 | `--pitch-mm P --offset-mm O` | Manual cut at a fixed pitch instead of auto frame detection. |
+| `--cut MM [MM ...]` | Force a frame line at these positions (mm on the preview ruler); each replaces the nearest auto cut. |
+| `--keep-partial` | Also write cut-off frames at the roll ends (e.g. a half frame at the end of the roll). |
 | `--width-mm W` | Crop every frame to a fixed width, centred in its cell. |
 | `--keep-blank` | Keep blank frames at the start/end of the roll. |
 | `--grade neutral` | Grade each frame as if it was scanned on its own, like VueScan's Neutral: black/white points in linear light, one stretch for all channels (colour cast kept, good for sunsets and night). `--black-pct` / `--white-pct` set the clipping (0.1 / 0.5 %). |
