@@ -48,13 +48,16 @@ def read_dpi(path):
 class Scans:
     """Loads scans oriented so film runs left->right along axis 1."""
 
-    def __init__(self, paths, axis, reverse):
+    def __init__(self, paths, axis, reverse, flip=()):
         self.paths, self.axis, self.reverse = paths, axis, reverse
+        self.flip = set(flip)  # scans made with the film the other way round (rotated 180)
         self.cache = {}
 
-    def orient(self, a):
+    def orient(self, a, flip=False):
         if a.ndim == 2:
             a = a[..., None]
+        if flip:
+            a = a[::-1, ::-1]
         if self.axis == "y":
             a = np.rot90(a, 1)    # 90 deg counter-clockwise (no mirroring); film runs left->right
         if self.reverse:
@@ -90,7 +93,7 @@ class Scans:
                     a = resize(a, self.ref[:2])
             if a.shape[2] < self.ref[2]:  # e.g. no infrared channel
                 a = np.concatenate([a, np.zeros(a.shape[:2] + (self.ref[2] - a.shape[2],), a.dtype)], 2)
-            self.cache[i] = self.orient(a)
+            self.cache[i] = self.orient(a, i in self.flip)
         return self.cache[i]
 
 
@@ -567,6 +570,10 @@ def main():
     ap.add_argument("--add", nargs="+", action="extend", metavar="FILE_OR_DIR",
                     help="extra scans (e.g. rescans) in any order/name: each is matched to where it "
                          "belongs, and the best-joining set of scans is used")
+    ap.add_argument("--tail", nargs="+", action="extend", metavar="FILE_OR_DIR",
+                    help="second scan round made from the far end of the roll (film fed in the "
+                         "other way round, so each scan is upside down and the files run from the "
+                         "roll's end backwards); joined onto the end of the main scans")
     ap.add_argument("--min-overlap-mm", type=float, default=0.3)
     ap.add_argument("--max-overlap-mm", type=float, default=10.0)
     ap.add_argument("--max-shift-mm", type=float, default=1.0, help="max perpendicular wander")
@@ -635,22 +642,35 @@ def main():
             extras.append(a)
         else:
             sys.exit(f"--add: not found: {a}")
-    ex_real = {os.path.realpath(q) for q in extras}
+    tail = []
+    for a in args.tail or []:
+        if os.path.isdir(a):
+            tail += sorted((q for q in glob.glob(os.path.join(a, "*"))
+                            if q.lower().endswith((".tif", ".tiff"))), key=natural_key)
+        elif os.path.isfile(a):
+            tail.append(a)
+        else:
+            sys.exit(f"--tail: not found: {a}")
+    tail.reverse()  # roll order: the last scan of the back round is nearest the roll's start
+    ex_real = {os.path.realpath(q) for q in extras + tail}
     paths = [q for q in paths if os.path.realpath(q) not in ex_real]
     n0 = len(paths)
-    allp = paths + extras
+    n1 = n0 + len(extras)
+    allp = paths + extras + tail
     N = len(allp)
     if extras:
         print(f"{len(extras)} extra scans to fit in (--add)")
+    if tail:
+        print(f"{len(tail)} scans from the roll's far end (--tail), turned 180 degrees")
 
     def label(i):
         base = os.path.splitext(os.path.basename(allp[i]))[0]
         m = re.search(r"(\d+)([A-Za-z]?)$", base)
         lab = m.group(1) + m.group(2) if m else base
-        return lab if i < n0 else "+" + lab
+        return lab if i < n0 else ("+" if i < n1 else "~") + lab
     labels = [label(i) for i in range(N)]
 
-    scans = Scans(allp, args.axis, args.reverse)
+    scans = Scans(allp, args.axis, args.reverse, flip=range(n1, N))
     min_ov = int(args.min_overlap_mm * ppm)
     max_dy = int(args.max_shift_mm * ppm)
     D = 8  # downscale for whole-scan matching
@@ -678,12 +698,12 @@ def main():
         if a.dtype == np.uint16:
             t /= 257.0
         tiles.append(np.clip(t, 0, 255).astype(np.uint8))
-        if 0 < i < n0:
+        if 0 < i < n0 or i > n1:  # roll neighbours (each scan round on its own)
             ov, dy, sc = register(prev_g, g, min_ov, int(args.max_overlap_mm * ppm), max_dy)
             regs0[(i - 1, i)] = [ov, dy, sc, sc < args.min_score]
             print(f"  {labels[i-1]:>6}->{labels[i]:<6}: overlap {ov/ppm:6.2f} mm  shift {dy/ppm:+5.2f} mm"
                   f"  score {sc:.2f}{'' if sc >= args.min_score else '  WEAK'}")
-        prev_g = g if i < n0 else None
+        prev_g = g if (i < n0 or i >= n1) else None
 
     ok_ov = [r[0] for r in regs0.values() if not r[3]]
     if not ok_ov and not args.step_mm:
@@ -702,10 +722,15 @@ def main():
             rel.append((a, b, widths[a] - r[0], r[1], r[2]))
     min_cols = max(2, min_ov // D)
     coarse_pairs = [(i, i + 2) for i in range(n0 - 2)]  # bridges over one bad scan
-    for j in range(n0, N):
+    for j in range(n0, n1):
         coarse_pairs += [(i, j) for i in range(j)]
+    for j in range(n1, N):  # --tail: find the join with the front round (and bridge bad scans)
+        coarse_pairs += [(i, j) for i in range(n1)] + ([(j - 2, j)] if j - 2 >= n1 else [])
     for a, b in coarse_pairs:
-        sy, sx, sc = locate(smalls[a], smalls[b], max(min_cols, int(3 * ppm / D)))
+        # joining the two rounds of --tail: demand half a scan of overlap, as a few mm can
+        # line up any frame gap with any other
+        mc = smalls[b].shape[1] // 2 if (b >= n1 and a < n1) else max(min_cols, int(3 * ppm / D))
+        sy, sx, sc = locate(smalls[a], smalls[b], mc)
         if sc >= max(0.7, args.min_score) and (b >= n0 or sx * D > 3 * ppm):
             rel.append((a, b, sx * D, sy * D, sc))
 
@@ -738,6 +763,11 @@ def main():
     # components without any roll scan could not be placed
     placed = []
     for cid, members in enumerate(comps):
+        if min(members) >= n1 and len(members) > 1:
+            print(f"  could not join the --tail scans {', '.join(labels[m_] for m_ in sorted(members))} "
+                  f"to the main scans - the two rounds must overlap (by a frame or more)")
+            sys.exit("--tail: the two scan rounds don't overlap; rescan a few frames where they "
+                     "meet (or add those scans to either round) and run again")
         if min(members) >= n0:
             for m_ in members:
                 print(f"  could not place {os.path.basename(allp[m_])} - no match anywhere in the roll")

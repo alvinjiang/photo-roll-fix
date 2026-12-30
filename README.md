@@ -40,7 +40,12 @@ pillow.
   (Neutral, White balance, ...) set levels per scan, which shows as brightness/colour steps at
   the joins. Let rollfix do that grading per frame instead (`--grade`). For scans that already
   have steps, `--match-tone` evens them out.
-- Output: 48-bit TIFF, raw file off, one TIFF per scan in the folder.
+- Exposure: put the brightest, thinnest frame of the roll in the scanner, keep the crop inside
+  the picture (sprocket holes and film edges let light straight through and would make every
+  frame dark), preview with Lock exposure off, then tick **Lock exposure** and scan the roll.
+- Filters: infrared clean, grain reduction and sharpening off; leave that to later steps.
+- Output: 48-bit TIFF (64-bit RGBI to keep the infrared channel), raw file off, one TIFF per
+  scan in the folder.
 
 ## Run
 
@@ -77,6 +82,37 @@ filenames). Then:
   `chain: 48 scans; dropped 0015, 0023; using added +0001`.
 - Added scans show with a `+` in the frame list and the preview.
 
+## Rolls too long for one batch: `--tail`
+
+If VueScan or the scanner can't take the whole roll in one go, scan it in two rounds:
+
+1. **Front round:** feed the roll in from the start and scan as far as it goes, into one folder.
+2. **Back round:** feed the roll in from the other end and scan back towards the middle, into a
+   second folder. Keep the emulsion side the same way up, as before.
+3. Make the two rounds **overlap by at least a frame or two**. The join between them is found by
+   image content, like any other join.
+
+```
+./rollfix FRONT -o FRAMES --axis y --tail BACK --dry-run
+```
+
+The back-round scans are turned 180° and put in roll order (their last scan is the one nearest
+the middle of the roll), then joined onto the end of the front round. Where the rounds overlap,
+the best-joining scans are used. They show with a `~` in the log and the preview. If the rounds
+don't overlap, rollfix stops with an error; rescan a few frames where they meet.
+
+**Keep both rounds on identical settings,** or the second half of the roll will look different:
+
+- After the front round, save the settings with **File | Save options**. Before the back round,
+  load the same file with **File | Load options**.
+- Check that **Lock exposure** is still ticked and the exposure value (RGB exposure) is the same
+  as in the front round. Never preview with Lock exposure off between the rounds: that sets a
+  new exposure.
+- Keep Lock film base color on and Color balance on None, as for the front round.
+- Don't use VueScan's rotate setting for the back round. rollfix turns the scans itself, so
+  both rounds go through VueScan the same way.
+- Any small difference left at the join is evened out by `--match-tone`.
+
 ## Output
 
 - `preview.jpg`: the stitched strip with a mm ruler. Green/red lines mark frame cuts; blue ticks
@@ -98,6 +134,7 @@ filenames). Then:
 | `--mirror` | Flip frames left-right. |
 | `--pitch-mm P --offset-mm O` | Manual cut at a fixed pitch instead of auto frame detection. |
 | `--cut MM [MM ...]` | Force a frame line at these positions (mm on the preview ruler); each replaces the nearest auto cut. |
+| `--tail BACK` | Second scan round made from the far end of the roll: turned 180° and joined onto the end of the main scans (see above). |
 | `--keep-partial` | Also write cut-off frames at the roll ends (e.g. a half frame at the end of the roll). |
 | `--width-mm W` | Crop every frame to a fixed width, centred in its cell. |
 | `--keep-blank` | Keep blank frames at the start/end of the roll. |
