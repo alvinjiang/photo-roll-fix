@@ -377,7 +377,7 @@ def band_refine(gaps, em, ea, s, p):
             new.append(g + float(np.interp(i, conf, offs)))
     # keep frame widths plausible; otherwise the old line stays
     for i in range(len(new)):
-        ok_ = all(0.85 * p <= abs(new[i] - new[j]) <= 1.15 * p
+        ok_ = all(abs(abs(new[i] - new[j]) - p) <= 2.5 * s
                   for j in (i - 1, i + 1) if 0 <= j < len(new))
         if not ok_:
             new[i] = gaps[i]
@@ -473,6 +473,71 @@ def auto_frames(prof, ppm, pitch_mm=None, hi=None, edge=None):
     return cells, p * q
 
 
+def even_frames(sd, hi, ppm, X, pitch_mm=None):
+    """Frame cells on one even grid, for cameras that advance the film exactly (e.g. an SLR).
+
+    Frame gaps are found only where they are certain: a narrow run (0.5-3 mm) of unexposed
+    film (as flat and dark as the darkest film on the roll) with exposed picture on both
+    sides. A whole black frame is a long run and doesn't count, and picture features (a
+    pylon in every shot from a tripod) are never as flat as unexposed film. One pitch and
+    phase is fitted to the gaps that agree; every frame, also in black stretches, is cut on
+    that grid. Returns (cells, pitch_px, info) or None if too few gaps agree."""
+    q = max(1, int(ppm // 20))
+    s = ppm / q
+    n_ = len(sd) // q * q
+    sd_, hi_ = sd[:n_].reshape(-1, q).mean(axis=1), hi[:n_].reshape(-1, q).mean(axis=1)
+    L = len(sd_)
+    f_sd, f_hi, m_hi = np.percentile(sd_, 2), np.percentile(hi_, 2), np.median(hi_)
+    U = (sd_ <= 3 * f_sd) & (hi_ <= f_hi + 0.15 * (m_hi - f_hi))
+    xs, ws = [], []
+    i, e1, e3 = 0, int(0.5 * s), int(3 * s)
+    while i < L:
+        if not U[i]:
+            i += 1
+            continue
+        j = i
+        while j < L and U[j]:
+            j += 1
+        if 0.5 * s <= j - i <= 3 * s and i > e1 and j < L - e1 \
+                and not U[i - e1: i - 1].any() and not U[j + 1: j + e1].any():
+            side = min(np.median(hi_[max(0, i - e3): i]), np.median(hi_[j: j + e3]))
+            xs.append((i + j - 1) / 2.0)
+            ws.append(np.log1p(side / (f_hi + 1e-9)))
+        i = j
+    x, w = np.array(xs), np.array(ws)
+    lo_p, hi_p = (pitch_mm - 0.3, pitch_mm + 0.3) if pitch_mm else (34.0, 40.0)
+    tol = 0.5 * s
+    best = None
+    for a in range(len(x)):
+        for b in range(a + 1, len(x)):
+            k = int(round((x[b] - x[a]) / (0.5 * (lo_p + hi_p) * s)))
+            if k < 1:
+                continue
+            p = (x[b] - x[a]) / k
+            if not lo_p * s <= p <= hi_p * s:
+                continue
+            r = (x - x[a]) / p
+            inl = np.abs(r - np.round(r)) * p <= tol
+            if best is None or w[inl].sum() > best[0]:
+                best = (w[inl].sum(), p, x[a], inl)
+    if best is None or best[3].sum() < 3:
+        return None
+    _, p, o, inl = best
+    for _ in range(3):  # least-squares pitch and phase from the agreeing gaps
+        k = np.round((x - o) / p)
+        o, p = np.linalg.lstsq(np.vstack([np.ones(inl.sum()), k[inl]]).T, x[inl], rcond=None)[0]
+        r = (x - o) / p
+        res = np.abs(r - np.round(r)) * p
+        inl = res <= tol
+    if inl.sum() < 3:
+        return None
+    first = o - np.ceil(o / p) * p
+    lines = [first + k * p for k in range(int((L - first) / p) + 2)]
+    cells = [(lines[k] * q, lines[k + 1] * q) for k in range(len(lines) - 1)]
+    info = (int(inl.sum()), len(x), float(np.sqrt(np.mean(res[inl] ** 2))) / s)
+    return cells, p * q, info
+
+
 def drop_blank_ends(cells, rowsd):
     """Drop blank (unexposed/leader) frames at either end of the roll.
 
@@ -532,7 +597,11 @@ def seam_report(regs, widths, gx, own, profs, frames, ppm, args, mode):
         g = np.array(good) / ppm
         print(f"measured overlap: min {g.min():.2f}  median {np.median(g):.2f}  max {g.max():.2f} mm"
               f"   (actual scanner step {min(steps):.2f}-{max(steps):.2f} mm, scan width {W:.2f} mm)")
-        u = int(round((g.max() - g.min()) * ppm / 2)) + int(0.3 * ppm)  # fallback uncertainty
+        # how far off an unmatched seam placed at the typical step can be: the spread of the
+        # scanner's normal steps (big overlaps from rescans or a --tail join don't count)
+        reg = g[np.abs(g - np.median(g)) <= args.max_slip_mm]
+        reg = reg if len(reg) else g
+        u = int(round((np.percentile(reg, 95) - np.percentile(reg, 5)) * ppm / 2)) + int(0.3 * ppm)
     else:
         print("no seam could be matched at all")
         u = int(3 * ppm)
@@ -586,6 +655,10 @@ def seam_report(regs, widths, gx, own, profs, frames, ppm, args, mode):
                    f"repeats a {dmg:.2f} mm sliver")
             minor.append(fr)
             drift = drift or mode == "manual"
+        elif u / ppm <= args.max_edge_mm:
+            msg = (f"unmatched, placed at the scanner's steady step; at most {u/ppm:.2f} mm of "
+                   f"picture could be missing or repeated at the join")
+            minor.append(fr)
         else:
             msg = (f"join cuts through image; up to {u/ppm:.2f} mm of picture could be "
                    f"missing or repeated there")
@@ -605,7 +678,8 @@ def seam_report(regs, widths, gx, own, profs, frames, ppm, args, mode):
         print("VERDICT: OK to keep, but use auto frame detection (no --offset-mm): it re-locks onto")
         print("  gaps after an unmatched seam; manual pitch/offset could drift.")
     elif minor:
-        print("VERDICT: OK - unmatched seams are in frame gaps; at worst thin edge slivers.")
+        print("VERDICT: OK - unmatched seams are in frame gaps or placed at the steady scanner step;")
+        print(f"  at worst a sliver of up to {u/ppm:.2f} mm at the join.")
     elif weak:
         print("VERDICT: OK - unmatched seams fall in blank film only. No rescan needed.")
     else:
@@ -683,6 +757,10 @@ def main():
                          "each overlap; use when VueScan's colour was not locked)")
     ap.add_argument("--blend-mm", type=float, default=None,
                     help="cross-fade width at each join in mm (default 0, or 2 with --match-tone)")
+    ap.add_argument("--even-spacing", action="store_true",
+                    help="the camera advances the film evenly (e.g. an SLR): fit one frame spacing "
+                         "to the clearest frame gaps and cut the whole roll on that grid, also "
+                         "through dark stretches where no frame line is visible")
     ap.add_argument("--keep-blank", action="store_true",
                     help="keep blank frames at the roll ends (default: skip them)")
     ap.add_argument("--keep-partial", action="store_true", help="also write cut-off end frames")
@@ -1159,8 +1237,18 @@ def main():
             k += 1
         mode = "manual"
     else:
-        cells, p = auto_frames(prof, ppm, args.pitch_mm, prof_hi, (prof_em, prof_ea))
-        mode = "auto"
+        ev = even_frames(prof_sd, prof_hi, ppm, X, args.pitch_mm) if args.even_spacing else None
+        if args.even_spacing and ev is None:
+            print("  even spacing: fewer than 3 clear frame gaps agree - using normal frame detection")
+        if ev is not None:
+            cells, p, (n_in, n_gaps, rms_) = ev
+            print(f"  even spacing: pitch {p / ppm:.3f} mm, fitted to {n_in} of {n_gaps} clear frame gaps "
+                  f"(rms {rms_:.2f} mm)")
+            mode = "even"
+            auto_frames.banded = None
+        else:
+            cells, p = auto_frames(prof, ppm, args.pitch_mm, prof_hi, (prof_em, prof_ea))
+            mode = "auto"
         if auto_frames.banded:
             print(f"  frame lines: {auto_frames.banded[0]} centred on their boundary band, "
                   f"{auto_frames.banded[1]} moved with their neighbours")

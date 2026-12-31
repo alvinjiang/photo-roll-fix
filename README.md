@@ -134,6 +134,7 @@ don't overlap, rollfix stops with an error; rescan a few frames where they meet.
 | `--rotate 0\|90\|180\|270` | Write frames as they look in `preview.jpg`, rotated clockwise by that much. Without it, frames keep the scans' orientation. |
 | `--mirror` | Flip frames left-right. |
 | `--pitch-mm P --offset-mm O` | Manual cut at a fixed pitch instead of auto frame detection. |
+| `--even-spacing` | For cameras that advance the film exactly (most SLRs): fit one frame spacing to the clearest frame gaps and cut the whole roll on that grid, also through dark stretches (night shots, black frames) where no frame line is visible. Falls back to normal detection if fewer than 3 clear gaps agree. |
 | `--cut MM [MM ...]` | Force a frame line at these positions (mm on the preview ruler); each replaces the nearest auto cut. |
 | `--tail BACK` | Second scan round made from the far end of the roll: turned 180° and joined onto the end of the main scans (see above). |
 | `--keep-partial` | Also write cut-off frames at the roll ends (e.g. a half frame at the end of the roll). |
@@ -159,6 +160,11 @@ Run `./rollfix --help` for the full list.
   and there is no dark line. Lines with no clear band move with their neighbours. The log says
   how many were centred (`frame lines: N centred on their boundary band, M moved with their
   neighbours`); check the moved ones in the preview and fix any with `--cut`.
+- On dark rolls (night shots, fireworks) dark picture areas can pass for frame lines and the
+  cuts wander. If the camera advances the film evenly (an SLR), use `--even-spacing`: it only
+  trusts narrow strips of unexposed film with picture on both sides, fits one spacing to them
+  and prints how many agreed (`even spacing: pitch 37.669 mm, fitted to 8 of 15 clear frame
+  gaps`).
 - Rotation (skew) between a reloaded film strip and the original scans is not modelled yet.
 
 ## License
