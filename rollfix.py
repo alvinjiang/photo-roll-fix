@@ -681,6 +681,7 @@ def main():
     f = max(1, int(round(H0 / args.preview_height)))
     f = max(f, int(np.ceil(N * first.shape[1] / 60000)))  # JPEG width limit 65535
     widths, heights, profs, tiles, smalls = [], [], [], [], []
+    mids, D2 = {}, max(1, min(D, int(ppm // 20)))  # ~20 px/mm copies for the --tail join
     profs_hi, profs_sd = [], []
     regs0 = {}
     prev_g = None
@@ -693,7 +694,10 @@ def main():
         profs.append(np.median(g[int(h * 0.2): int(h * 0.8)], axis=0))  # robust to picture detail
         profs_hi.append(np.percentile(g[int(h * 0.05): int(h * 0.95): 4], 90, axis=0))
         profs_sd.append(g[int(h * 0.1): int(h * 0.9): 4].std(axis=0))
-        smalls.append(gradmag(small_gray(g, D)))
+        sg = small_gray(g, D)
+        smalls.append(gradmag(sg))
+        if i >= n1 or (N > n1 and i < n0):
+            mids[i] = sg if D2 == D else small_gray(g, D2)  # for joining the --tail rounds
         t = a[::f, ::f, : min(3, a.shape[2])].astype(np.float32)
         if a.dtype == np.uint16:
             t /= 257.0
@@ -731,7 +735,11 @@ def main():
         if b >= n1 and a < n1:
             # joining the two rounds of --tail: demand half a scan of overlap (a few mm can line
             # up any frame gap with any other); the coarse score is only a lead, checked below
-            sy, sx, sc = locate(smalls[a], smalls[b], smalls[b].shape[1] // 2)
+            # picture rows only: the film-border edges match at any position along the film
+            ha, hb = smalls[a].shape[0], smalls[b].shape[0]
+            sy, sx, sc = locate(smalls[a][ha // 10: ha - ha // 10], smalls[b][hb // 10: hb - hb // 10],
+                                smalls[b].shape[1] // 2)
+            sy += ha // 10 - hb // 10
             if sc >= 0.2:
                 tail_cands.append((sc, a, b, sx * D, sy * D))
             continue
@@ -741,20 +749,23 @@ def main():
 
     if N > n1:
         # check the best leads at (near) full resolution; keep those that really match
-        f2 = 2 if ppm > 80 else 1
+        f2 = D2
 
         def refine(a, b, dx, dy):
+            # at ~20 px/mm on the picture rows only (film-border edges match anywhere and
+            # inflate false matches); the chain's precise joins refine at full resolution later
             if dx < 0:
                 r_ = refine(b, a, -dx, -dy)
                 return None if r_ is None else (-r_[0], -r_[1], r_[2])
             exp_ov = (widths[a] - dx) / f2
             if exp_ov * f2 < 2 * min_ov:
                 return None
-            ga = gray(scans.load(a))[::f2, ::f2]
-            gb = gray(scans.load(b))[::f2, ::f2]
-            ov, dy2, sc = register(ga, gb, max(2, int(exp_ov - 2 * ppm / f2)),
-                                   int(exp_ov + 2 * ppm / f2), int(2 * ppm / f2), int(dy / f2))
-            return widths[a] - ov * f2, dy2 * f2, sc
+            ga, gb = mids[a], mids[b]
+            ca, cb = ga.shape[0] // 10, gb.shape[0] // 10
+            ov, dy2, sc = register(ga[ca: ga.shape[0] - ca], gb[cb: gb.shape[0] - cb],
+                                   max(2, int(exp_ov - 2 * ppm / f2)), int(exp_ov + 2 * ppm / f2),
+                                   int(2 * ppm / f2), int(dy / f2) + cb - ca)
+            return widths[a] - ov * f2, (dy2 - cb + ca) * f2, sc
 
         # where each scan sits within its own round (neighbour joins; median step if weak)
         steps_ = [widths[a] - r[0] for (a, b), r in regs0.items() if not r[3]]
