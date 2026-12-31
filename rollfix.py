@@ -726,13 +726,75 @@ def main():
         coarse_pairs += [(i, j) for i in range(j)]
     for j in range(n1, N):  # --tail: find the join with the front round (and bridge bad scans)
         coarse_pairs += [(i, j) for i in range(n1)] + ([(j - 2, j)] if j - 2 >= n1 else [])
+    tail_cands = []
     for a, b in coarse_pairs:
-        # joining the two rounds of --tail: demand half a scan of overlap, as a few mm can
-        # line up any frame gap with any other
-        mc = smalls[b].shape[1] // 2 if (b >= n1 and a < n1) else max(min_cols, int(3 * ppm / D))
-        sy, sx, sc = locate(smalls[a], smalls[b], mc)
+        if b >= n1 and a < n1:
+            # joining the two rounds of --tail: demand half a scan of overlap (a few mm can line
+            # up any frame gap with any other); the coarse score is only a lead, checked below
+            sy, sx, sc = locate(smalls[a], smalls[b], smalls[b].shape[1] // 2)
+            if sc >= 0.2:
+                tail_cands.append((sc, a, b, sx * D, sy * D))
+            continue
+        sy, sx, sc = locate(smalls[a], smalls[b], max(min_cols, int(3 * ppm / D)))
         if sc >= max(0.7, args.min_score) and (b >= n0 or sx * D > 3 * ppm):
             rel.append((a, b, sx * D, sy * D, sc))
+
+    if N > n1:
+        # check the best leads at (near) full resolution; keep those that really match
+        f2 = 2 if ppm > 80 else 1
+
+        def refine(a, b, dx, dy):
+            if dx < 0:
+                r_ = refine(b, a, -dx, -dy)
+                return None if r_ is None else (-r_[0], -r_[1], r_[2])
+            exp_ov = (widths[a] - dx) / f2
+            if exp_ov * f2 < 2 * min_ov:
+                return None
+            ga = gray(scans.load(a))[::f2, ::f2]
+            gb = gray(scans.load(b))[::f2, ::f2]
+            ov, dy2, sc = register(ga, gb, max(2, int(exp_ov - 2 * ppm / f2)),
+                                   int(exp_ov + 2 * ppm / f2), int(2 * ppm / f2), int(dy / f2))
+            return widths[a] - ov * f2, dy2 * f2, sc
+
+        # where each scan sits within its own round (neighbour joins; median step if weak)
+        steps_ = [widths[a] - r[0] for (a, b), r in regs0.items() if not r[3]]
+        stp = int(np.median(steps_)) if steps_ else int((args.step_mm or 30) * ppm)
+        xr = {0: 0, n1: 0}
+        for i in list(range(1, n0)) + list(range(n1 + 1, N)):
+            r = regs0.get((i - 1, i))
+            xr[i] = xr[i - 1] + (stp if r is None or r[3] else widths[i - 1] - r[0])
+
+        tail_cands.sort(reverse=True)
+        good, tried = [], []
+        for sc0, a, b, dx, dy in tail_cands[:20]:
+            r_ = refine(a, b, dx, dy)
+            tried.append((labels[a], labels[b], sc0, r_[2] if r_ else None))
+            if r_ and r_[2] >= args.min_score:
+                good.append((r_[2], a, b, r_[0], r_[1], xr.get(a, 0) + r_[0] - xr[b]))
+        # anchor on the best full-res match; keep only matches that agree with it on where the
+        # back round sits (false ones line up frame gaps a frame or more away)
+        best_grp = []
+        if good:
+            top = max(good)
+            best_grp = [h for h in good if abs(h[5] - top[5]) <= 1.5 * ppm]
+            rival = max([h[0] for h in good if h not in best_grp], default=0.0)
+            if top[0] < 0.9 and top[0] - rival < 0.1:  # not clearly better than the false ones
+                print(f"  --tail: best join {labels[top[1]]} ~ {labels[top[2]]} scores {top[0]:.2f}, "
+                      f"no better than a contradicting match ({rival:.2f}) - not trusted")
+                best_grp = []
+        for sc, a, b, dx, dy, _ in best_grp:
+            rel.append((a, b, dx, dy, sc))
+        if best_grp:
+            print("  --tail join: " + ", ".join(
+                f"{labels[a]} ~ {labels[b]} (overlap {(widths[a] - abs(dx)) / ppm:.1f} mm, score {sc:.2f})"
+                for sc, a, b, dx, dy, _ in sorted(best_grp, reverse=True)[:4]))
+            rej = [h for h in good if h not in best_grp]
+            if rej:
+                print(f"    ({len(rej)} inconsistent match(es) ignored, best score {max(rej)[0]:.2f})")
+        else:
+            print("  --tail join not found; best leads (coarse score -> full-res score): " +
+                  (", ".join(f"{x} ~ {y} {c:.2f} -> {'-' if f_ is None else f'{f_:.2f}'}"
+                             for x, y, c, f_ in tried[:5]) or "none"))
 
     # ---- global positions: maximum spanning forest over the relations
     adj = {i: [] for i in range(N)}
@@ -813,10 +875,17 @@ def main():
         # film not covered between a and b costs heavily (prefer full-length scans)
         hole = max(0.0, (pos[b][0] - pos[a][0] - widths[a]) / ppm)
         va, vb = views2(smalls[a], smalls[b], sy, sx)
+        r0 = regs0.get((a, b))
+        if (va is None or va.shape[1] < min_cols) and r0 is not None and not r0[3] and comp[a] == comp[b]:
+            return (1.0 - r0[2]) + 0.05
         if va is None or va.shape[1] < min_cols or comp[a] != comp[b]:
             return 10.0 + hole
         sc = ncc(va, vb)
-        return (1.0 - sc) + 0.05 if sc >= args.min_score else 10.0 + hole
+        r0 = regs0.get((a, b))
+        if r0 is not None and not r0[3]:  # roll neighbours: the full-res match is better evidence
+            sc = max(sc, r0[2])
+        cross = 1.0 if (a >= n1) != (b >= n1) else 0.0  # cross between --tail rounds only once
+        return (1.0 - sc) + 0.05 + cross if sc >= args.min_score else 10.0 + hole
 
     INF = float("inf")
     cost = {q: (0.0 if xs[q] <= left + prog else INF) for q in order}
