@@ -320,7 +320,71 @@ def centre_dark(pr, wide, g, s):
     return c if (r - l) <= 4 * s and abs(c - g) <= 3 * s else float(g)
 
 
-def auto_frames(prof, ppm, pitch_mm=None, hi=None):
+def edge_profile(g, ppm):
+    """Per-column signed and absolute brightness step along the film, at ~20 px/mm, over the
+    picture rows (the film-border bands are left out). A frame boundary is a straight edge
+    down the whole picture height: its steps all share one sign."""
+    h = g.shape[0]
+    rr = g[int(h * 0.12): int(h * 0.88): 4].astype(np.float32)
+    k = max(1, int(ppm // 40))                      # half of a ~20 px/mm cell
+    cs = np.cumsum(np.pad(rr, ((0, 0), (2 * k + 1, 2 * k + 1)), mode="edge"), axis=1)
+    box = (cs[:, 2 * k:] - cs[:, : -2 * k]) / (2 * k)  # box mean of width 2k, shifted by k
+    d = box[:, 2 * k: 2 * k + rr.shape[1]] - box[:, : rr.shape[1]]
+    return d.mean(axis=0), np.abs(d).mean(axis=0)
+
+
+def band_refine(gaps, em, ea, s, p):
+    """Move frame lines to the middle of their boundary band.
+
+    On rolls without dark frame lines (frames touching or slightly overlapping) the boundary
+    is a narrow band with a straight edge on each side. Find the pair of opposite edges near
+    each line, learn the usual band width from the clear ones, and centre the lines there;
+    lines with no clear band move with their neighbours. Returns (gaps, n_centred, n_moved)."""
+    st = em * np.abs(em) / (ea + 1e-9)
+    st = np.convolve(st, np.ones(3) / 3, "same")
+    X = len(st)
+
+    def best_band(g, wmin, wmax):
+        lo, hi = max(1, int(g - 3 * s)), min(X - 2, int(g + 3 * s))
+        seg = st[lo:hi]
+        if len(seg) < 4:
+            return None
+        noise = float(np.median(np.abs(seg))) + 1e-12
+        best = None
+        for w in range(max(1, int(wmin * s)), int(wmax * s) + 1):
+            a_, b_ = seg[:-w], seg[w:]
+            v = np.where(a_ * b_ < 0, np.minimum(np.abs(a_), np.abs(b_)), 0.0)
+            i = int(np.argmax(v))
+            if best is None or v[i] > best[0]:
+                best = (float(v[i]), lo + i + w / 2.0, w / s)
+        return None if best is None else (best[1], best[2], best[0] / noise)
+
+    first = [best_band(g, 0.3, 3.0) for g in gaps]
+    widths_ = [b[1] for b in first if b and b[2] >= 10]
+    if len(widths_) < 3:
+        return gaps, 0, 0
+    w0 = float(np.median(widths_))
+    bands = [best_band(g, 0.5 * w0, 1.8 * w0) for g in gaps]
+    conf = [i for i, b in enumerate(bands) if b and b[2] >= 8 and abs(b[0] - gaps[i]) <= 3 * s]
+    if len(conf) < 3:
+        return gaps, 0, 0
+    offs = np.array([bands[i][0] - gaps[i] for i in conf])
+    new = []
+    for i, g in enumerate(gaps):
+        if i in conf:
+            new.append(bands[i][0])
+        else:
+            new.append(g + float(np.interp(i, conf, offs)))
+    # keep frame widths plausible; otherwise the old line stays
+    for i in range(len(new)):
+        ok_ = all(0.85 * p <= abs(new[i] - new[j]) <= 1.15 * p
+                  for j in (i - 1, i + 1) if 0 <= j < len(new))
+        if not ok_:
+            new[i] = gaps[i]
+    return new, len(conf), len(gaps) - len(conf)
+
+
+def auto_frames(prof, ppm, pitch_mm=None, hi=None, edge=None):
     """Frame cells (start, end) in px, from the narrow dark lines between frames.
 
     A frame line is a ~1-1.5 mm band darker than the 8 mm around it. Broad dark picture
@@ -397,6 +461,13 @@ def auto_frames(prof, ppm, pitch_mm=None, hi=None):
         gaps.insert(0, gaps[0] - p)
     while gaps[-1] + p < X:
         gaps.append(gaps[-1] + p)
+    auto_frames.banded = None
+    if edge is not None:
+        em_ = edge[0][:n_].reshape(-1, q).mean(axis=1)
+        ea_ = edge[1][:n_].reshape(-1, q).mean(axis=1)
+        gaps, nc_, nm_ = band_refine(gaps, em_, ea_, s, p)
+        if nc_:
+            auto_frames.banded = (nc_, nm_)
     edges = [gaps[0] - p] + gaps + [gaps[-1] + p]
     cells = [(edges[k] * q, edges[k + 1] * q) for k in range(len(edges) - 1)]
     return cells, p * q
@@ -682,7 +753,7 @@ def main():
     f = max(f, int(np.ceil(N * first.shape[1] / 60000)))  # JPEG width limit 65535
     widths, heights, profs, tiles, smalls = [], [], [], [], []
     mids, D2 = {}, max(1, min(D, int(ppm // 20)))  # ~20 px/mm copies for the --tail join
-    profs_hi, profs_sd = [], []
+    profs_hi, profs_sd, profs_em, profs_ea = [], [], [], []
     regs0 = {}
     prev_g = None
     for i in range(N):
@@ -694,6 +765,9 @@ def main():
         profs.append(np.median(g[int(h * 0.2): int(h * 0.8)], axis=0))  # robust to picture detail
         profs_hi.append(np.percentile(g[int(h * 0.05): int(h * 0.95): 4], 90, axis=0))
         profs_sd.append(g[int(h * 0.1): int(h * 0.9): 4].std(axis=0))
+        em_, ea_ = edge_profile(g, ppm)
+        profs_em.append(em_)
+        profs_ea.append(ea_)
         sg = small_gray(g, D)
         smalls.append(gradmag(sg))
         if i >= n1 or (N > n1 and i < n0):
@@ -992,6 +1066,8 @@ def main():
     profs = [profs[q] for q in seq]
     profs_hi = [profs_hi[q] for q in seq]
     profs_sd = [profs_sd[q] for q in seq]
+    profs_em = [profs_em[q] for q in seq]
+    profs_ea = [profs_ea[q] for q in seq]
     tiles = [tiles[q] for q in seq]
     short = [labels[q] for q in seq]
     n = len(seq)
@@ -1062,7 +1138,11 @@ def main():
     prof = np.zeros(X, np.float32)
     prof_hi = np.zeros(X, np.float32)
     prof_sd = np.zeros(X, np.float32)
+    prof_em = np.zeros(X, np.float32)
+    prof_ea = np.zeros(X, np.float32)
     for i, (s_, e_) in enumerate(own):
+        prof_em[s_:e_] = profs_em[i][s_ - gx[i]: e_ - gx[i]]
+        prof_ea[s_:e_] = profs_ea[i][s_ - gx[i]: e_ - gx[i]]
         prof[s_:e_] = profs[i][s_ - gx[i]: e_ - gx[i]]
         prof_hi[s_:e_] = profs_hi[i][s_ - gx[i]: e_ - gx[i]]
         prof_sd[s_:e_] = profs_sd[i][s_ - gx[i]: e_ - gx[i]]
@@ -1079,8 +1159,11 @@ def main():
             k += 1
         mode = "manual"
     else:
-        cells, p = auto_frames(prof, ppm, args.pitch_mm, prof_hi)
+        cells, p = auto_frames(prof, ppm, args.pitch_mm, prof_hi, (prof_em, prof_ea))
         mode = "auto"
+        if auto_frames.banded:
+            print(f"  frame lines: {auto_frames.banded[0]} centred on their boundary band, "
+                  f"{auto_frames.banded[1]} moved with their neighbours")
         if args.cut:
             edges = [c[0] for c in cells] + [cells[-1][1]]
             for mm in args.cut:

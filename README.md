@@ -9,7 +9,8 @@ roll as fixed-step, **overlapping** chunks instead of frames. `rollfix` then:
 
 1. aligns every chunk to its neighbours by image content (phase correlation on the overlap),
 2. fits in any extra rescans you made of problem areas, choosing the best-matching chain of scans,
-3. finds the thin dark lines between frames (uneven camera spacing is fine),
+3. finds the frame lines: thin dark lines, or on rolls without them the narrow band where two
+   frames meet (uneven camera spacing is fine),
 4. tells you whether anything needs rescanning, and
 5. writes one TIFF per frame at the original bit depth, with metadata and ICC profile carried over.
 
@@ -153,6 +154,11 @@ Run `./rollfix --help` for the full list.
   folder.
 - Auto frame detection looks for a 1–1.5 mm band darker than the 8 mm around it. If a line can't
   be seen (two dark frames together) it is placed halfway.
+- Each line is then centred on its boundary band: the pair of straight edges, running the full
+  picture height, on either side of it. This also works where frames touch or overlap slightly
+  and there is no dark line. Lines with no clear band move with their neighbours. The log says
+  how many were centred (`frame lines: N centred on their boundary band, M moved with their
+  neighbours`); check the moved ones in the preview and fix any with `--cut`.
 - Rotation (skew) between a reloaded film strip and the original scans is not modelled yet.
 
 ## License
