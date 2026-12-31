@@ -759,39 +759,72 @@ def main():
         # where each scan sits within its own round (neighbour joins; median step if weak)
         steps_ = [widths[a] - r[0] for (a, b), r in regs0.items() if not r[3]]
         stp = int(np.median(steps_)) if steps_ else int((args.step_mm or 30) * ppm)
-        xr = {0: 0, n1: 0}
+        xr, yr = {0: 0, n1: 0}, {0: 0, n1: 0}
         for i in list(range(1, n0)) + list(range(n1 + 1, N)):
             r = regs0.get((i - 1, i))
-            xr[i] = xr[i - 1] + (stp if r is None or r[3] else widths[i - 1] - r[0])
+            ok_ = r is not None and not r[3]
+            xr[i] = xr[i - 1] + (widths[i - 1] - r[0] if ok_ else stp)
+            yr[i] = yr[i - 1] + (r[1] if ok_ else 0)
 
         tail_cands.sort(reverse=True)
-        good, tried = [], []
+        good, tried, checked = [], [], {}
         for sc0, a, b, dx, dy in tail_cands[:20]:
             r_ = refine(a, b, dx, dy)
             tried.append((labels[a], labels[b], sc0, r_[2] if r_ else None))
-            if r_ and r_[2] >= args.min_score:
-                good.append((r_[2], a, b, r_[0], r_[1], xr.get(a, 0) + r_[0] - xr[b]))
-        # anchor on the best full-res match; keep only matches that agree with it on where the
-        # back round sits (false ones line up frame gaps a frame or more away)
-        best_grp = []
-        if good:
-            top = max(good)
-            best_grp = [h for h in good if abs(h[5] - top[5]) <= 1.5 * ppm]
-            rival = max([h[0] for h in good if h not in best_grp], default=0.0)
-            if top[0] < 0.9 and top[0] - rival < 0.1:  # not clearly better than the false ones
-                print(f"  --tail: best join {labels[top[1]]} ~ {labels[top[2]]} scores {top[0]:.2f}, "
-                      f"no better than a contradicting match ({rival:.2f}) - not trusted")
-                best_grp = []
-        for sc, a, b, dx, dy, _ in best_grp:
-            rel.append((a, b, dx, dy, sc))
-        if best_grp:
+            if r_:
+                checked[(a, b)] = r_
+            if r_ and r_[2] >= args.min_score and a < n0:
+                good.append((r_[2], a, b, xr[a] + r_[0] - xr[b], yr[a] + r_[1] - yr[b]))
+        # Each match implies where the whole back round sits. A single pair can match falsely
+        # (frame gaps line up), so test each placement on several scan pairs it says overlap.
+        hyps = []
+        for g_ in sorted(good, reverse=True):
+            if all(abs(g_[3] - h[0]) > 1.5 * ppm for h in hyps):
+                hyps.append((g_[3], g_[4]))
+        results = []
+        for tx, ty in hyps[:4]:
+            pairs = {}
+            for b in range(n1, N):
+                for a in range(n0):
+                    dx = tx + xr[b] - xr[a]
+                    ov_ = widths[a] - abs(dx)
+                    if ov_ >= 0.5 * widths[a] and (b not in pairs or ov_ > pairs[b][0]):
+                        pairs[b] = (ov_, a, dx, ty + yr[b] - yr[a])
+            bs = sorted(pairs)
+            if len(bs) > 5:
+                bs = [bs[int(round(k * (len(bs) - 1) / 4))] for k in range(5)]
+            scs, rels_ = [], []
+            for b in bs:
+                ov_, a, dx, dy = pairs[b]
+                r_ = checked.get((a, b))
+                if r_ is None or abs(r_[0] - dx) > 1.5 * ppm:
+                    r_ = refine(a, b, dx, dy)
+                    if r_:
+                        checked[(a, b)] = r_
+                scs.append(r_[2] if r_ else 0.0)
+                if r_ and r_[2] >= args.min_score:
+                    rels_.append((a, b, r_[0], r_[1], r_[2]))
+            if scs:
+                results.append((float(np.mean(scs)), len(scs), rels_, tx))
+        results.sort(key=lambda r: r[0], reverse=True)
+        if results:
+            print("  --tail placements checked: " + "; ".join(
+                f"{labels[r[2][0][0]] + ' ~ ' + labels[r[2][0][1]] if r[2] else '?'} "
+                f"mean score {r[0]:.2f} over {r[1]} pair(s)" for r in results))
+        ok_join = False
+        if results:
+            best_r = results[0]
+            second = results[1][0] if len(results) > 1 else 0.0
+            ok_join = best_r[0] >= 0.65 and (best_r[0] >= 0.9 or best_r[0] - second >= 0.08)
+        if ok_join:
+            for r_ in best_r[2]:
+                rel.append(r_)
             print("  --tail join: " + ", ".join(
                 f"{labels[a]} ~ {labels[b]} (overlap {(widths[a] - abs(dx)) / ppm:.1f} mm, score {sc:.2f})"
-                for sc, a, b, dx, dy, _ in sorted(best_grp, reverse=True)[:4]))
-            rej = [h for h in good if h not in best_grp]
-            if rej:
-                print(f"    ({len(rej)} inconsistent match(es) ignored, best score {max(rej)[0]:.2f})")
+                for a, b, dx, dy, sc in best_r[2][:5]))
         else:
+            if results:
+                print("  --tail: no placement clearly better than the others - not trusted")
             print("  --tail join not found; best leads (coarse score -> full-res score): " +
                   (", ".join(f"{x} ~ {y} {c:.2f} -> {'-' if f_ is None else f'{f_:.2f}'}"
                              for x, y, c, f_ in tried[:5]) or "none"))
